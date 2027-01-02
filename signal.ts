@@ -5,6 +5,8 @@
  *   • Bearish when EMA20 < EMA50 and RSI14 < 45
  *   • No trade when the market is choppy (ATR14 above its 20‑period median)
  *   • Returns a clear reason for every decision.
+ *   • NEW: a second independent signal (MACD) is added. A trade is taken only
+ *     when both the original EMA/RSI signal **and** the MACD signal agree.
  */
 import type { Snapshot } from "./racer.js";
 import type { Regime } from "./regime.js";
@@ -61,12 +63,45 @@ function median(arr: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
+/** MACD (12‑EMA minus 26‑EMA) and signal line (9‑EMA of MACD) */
+function macd(values: number[]): { macd: number; signal: number } {
+  if (values.length < 26) return { macd: 0, signal: 0 };
+  const ema12 = ema(values, 12);
+  const ema26 = ema(values, 26);
+  const macdVal = ema12 - ema26;
+  // For signal line we need a series of MACD values; approximate using the same period
+  // by recomputing over the last 9 values if enough data exists.
+  const macdSeries: number[] = [];
+  for (let i = values.length - 9; i < values.length; i++) {
+    const slice = values.slice(0, i + 1);
+    if (slice.length >= 26) {
+      const e12 = ema(slice, 12);
+      const e26 = ema(slice, 26);
+      macdSeries.push(e12 - e26);
+    }
+  }
+  const signalLine = macdSeries.length ? ema(macdSeries, 9) : macdVal;
+  return { macd: macdVal, signal: signalLine };
+}
+
+/** second independent signal based on MACD */
+function macdSignal(values: number[]): { bias: "long" | "short" | "flat"; reason: string } {
+  const { macd, signal } = macd(values);
+  if (macd > signal) {
+    return { bias: "long", reason: `MACD bullish (MACD ${macd.toFixed(2)} > signal ${signal.toFixed(2)})` };
+  }
+  if (macd < signal) {
+    return { bias: "short", reason: `MACD bearish (MACD ${macd.toFixed(2)} < signal ${signal.toFixed(2)})` };
+  }
+  return { bias: "flat", reason: `MACD neutral (MACD ${macd.toFixed(2)} ≈ signal ${signal.toFixed(2)})` };
+}
+
 export function signal(snap: Snapshot, regime: Regime): Signal {
   const closes = snap.candles.map(c => c.c);
   const highs = snap.candles.map(c => c.h);
   const lows = snap.candles.map(c => c.l);
 
-  // compute indicators
+  // compute primary indicators
   const ema20 = ema(closes, 20);
   const ema50 = ema(closes, 50);
   const rsi14 = rsi(closes, 14);
@@ -92,16 +127,30 @@ export function signal(snap: Snapshot, regime: Regime): Signal {
     return { bias: "flat", strength: 0, reason: "Market is choppy (ATR14 above 20‑period median)." };
   }
 
-  // bullish condition
+  // primary EMA/RSI signal
+  let primaryBias: "long" | "short" | "flat" = "flat";
+  let primaryReason = "";
   if (ema20 > ema50 && rsi14 > 55) {
-    return { bias: "long", strength: 1, reason: `Bullish: EMA20 (${ema20.toFixed(2)}) > EMA50 (${ema50.toFixed(2)}) and RSI14 (${rsi14.toFixed(1)}) > 55.` };
+    primaryBias = "long";
+    primaryReason = `Bullish: EMA20 (${ema20.toFixed(2)}) > EMA50 (${ema50.toFixed(2)}) and RSI14 (${rsi14.toFixed(1)}) > 55.`;
+  } else if (ema20 < ema50 && rsi14 < 45) {
+    primaryBias = "short";
+    primaryReason = `Bearish: EMA20 (${ema20.toFixed(2)}) < EMA50 (${ema50.toFixed(2)}) and RSI14 (${rsi14.toFixed(1)}) < 45.`;
+  } else {
+    primaryBias = "flat";
+    primaryReason = `No clear edge (EMA20 ${ema20.toFixed(2)} vs EMA50 ${ema50.toFixed(2)}, RSI14 ${rsi14.toFixed(1)}).`;
   }
 
-  // bearish condition
-  if (ema20 < ema50 && rsi14 < 45) {
-    return { bias: "short", strength: 1, reason: `Bearish: EMA20 (${ema20.toFixed(2)}) < EMA50 (${ema50.toFixed(2)}) and RSI14 (${rsi14.toFixed(1)}) < 45.` };
+  // secondary MACD signal
+  const macdRes = macdSignal(closes);
+
+  // combine: trade only when both signals agree and are not flat
+  if (primaryBias !== "flat" && macdRes.bias !== "flat" && primaryBias === macdRes.bias) {
+    const combinedReason = `${primaryReason} && ${macdRes.reason}`;
+    return { bias: primaryBias, strength: 1, reason: combinedReason };
   }
 
-  // no clear edge
-  return { bias: "flat", strength: 0, reason: `No clear edge (EMA20 ${ema20.toFixed(2)} vs EMA50 ${ema50.toFixed(2)}, RSI14 ${rsi14.toFixed(1)}).` };
+  // otherwise stay flat
+  const flatReason = `Signals disagree or neutral (primary: ${primaryBias}, MACD: ${macdRes.bias}).`;
+  return { bias: "flat", strength: 0, reason: flatReason };
 }
