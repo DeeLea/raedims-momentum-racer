@@ -27,10 +27,12 @@ async function metaForAsset(asset: string): Promise<{ funding: number; openInter
     body: JSON.stringify({ type: "metaAndAssetCtxs" }),
   });
   if (!r.ok) throw new Error(`meta data answered ${r.status}`);
-  const [universe, assetData] = (await r.json()) as [
-    { name: string }[],
+  // Hyperliquid returns [{ universe: [...] }, [...asset contexts]]
+  const [meta, assetData] = (await r.json()) as [
+    { universe: { name: string }[] },
     { funding: string; openInterest: string }[]
   ];
+  const universe = Array.isArray(meta) ? meta : meta.universe;
   const idx = universe.findIndex(u => u.name === asset);
   if (idx === -1) throw new Error(`asset ${asset} not found in meta response`);
   const data = assetData[idx];
